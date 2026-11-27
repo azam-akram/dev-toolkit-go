@@ -1,0 +1,13 @@
+/* Styles for the workbench screens; the shared components are styled in ui/ui.css. */
+.small { font-size: 12px; }
+.detail-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.facts dt { color: #697487; font-size: 12px; font-weight: 650; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.checks { padding-left: 18px; margin: 0 0 14px; }
+.checks li { margin-bottom: 6px; }
+.letter { border-left: 3px solid var(--border); padding-left: 12px; margin-bottom: 12px; }
+.letter h4 { margin: 0 0 4px; }
+.letter p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+tr.selected td { background: #f1f2fb; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }

@@ -1,0 +1,73 @@
+# Redis is a cache of the worklist and nothing else (docs: redis.md). Everything in it can be rebuilt from the platform,
+# so it has no volume and no persistence: a restart or a flush empties it, and the next requests refill it.
+#
+#   maxmemory 64mb + allkeys-lru  the cache cannot grow past 64 MB; when full, the least recently used entry is evicted.
+#                                 (Every entry the app writes also expires after WORKLIST_CACHE_TTL, 60 s by default.)
+#   save "" / appendonly no       no snapshots and no append-only file: nothing is written to disk.
+#
+# The container limit (128Mi) is above maxmemory so that Redis evicts before Kubernetes would kill the container.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: referral-workbench
+  labels: {app: redis}
+spec:
+  selector: {app: redis}
+  ports:
+    - {name: redis, port: 6379, targetPort: redis}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: referral-workbench
+  labels: {app: redis}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: redis}
+  template:
+    metadata:
+      labels: {app: redis}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: redis
+          image: redis:8.2.10-bookworm@sha256:47670742d7924adbcdb404d1288b6327815b23141969c0939b8e5d61f78c2634
+          # Run the server directly: the image's entrypoint script is only needed to change user, and we already are one.
+          command: [redis-server]
+          args: [--save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru, --bind, "0.0.0.0", --protected-mode, "no"]
+          ports:
+            - {name: redis, containerPort: 6379}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          startupProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          emptyDir: {sizeLimit: 16Mi}

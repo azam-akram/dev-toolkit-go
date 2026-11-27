@@ -1,0 +1,38 @@
+{
+  "name": "referral-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "vite",
+    "type-check": "tsc --noEmit",
+    "build": "pnpm type-check && vite build",
+    "test:ui": "vitest run",
+    "test:go": "go test -race ./...",
+    "test": "pnpm test:go && pnpm test:ui",
+    "check": "go vet ./... && pnpm test && pnpm build",
+    "cluster:up": "bash scripts/cluster.sh up",
+    "image:load": "bash scripts/cluster.sh image",
+    "app:forward": "bash scripts/cluster.sh forward",
+    "cluster:down": "bash scripts/cluster.sh down"
+  },
+  "dependencies": {
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@testing-library/react": "16.3.2",
+    "@types/node": "24.10.1",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "6.0.1",
+    "jsdom": "28.1.0",
+    "typescript": "5.9.3",
+    "vite": "8.3.4",
+    "vitest": "5.0.4"
+  }
+}

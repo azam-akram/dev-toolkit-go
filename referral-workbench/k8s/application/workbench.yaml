@@ -1,0 +1,96 @@
+# The workbench application: two identical, stateless replicas behind one Service. Everything that must be shared
+# between them lives in Postgres (reviews, task operations) or Redis (the worklist cache).
+#
+# Startup order: the app applies its own database migrations at startup (golang-migrate holds a lock, so the two
+# replicas take turns), so Postgres must be reachable first. If it is not, the container exits and Kubernetes
+# restarts it with a back-off until it is; k8s/deploy.sh also waits for Postgres before applying this file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workbench-config
+  namespace: referral-workbench
+data:
+  # The platform's Service DNS name. Changing this to an unreachable address makes /readyz fail, which takes
+  # the replicas out of the Service without restarting them.
+  PLATFORM_BASE_URL: http://mock-platform.referral-workbench.svc.cluster.local:4000
+  REDIS_URL: redis://redis.referral-workbench.svc.cluster.local:6379
+  WORKLIST_CACHE_TTL: 60s
+  LOG_LEVEL: info
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: referral-workbench
+  namespace: referral-workbench
+  labels: {app: referral-workbench}
+spec:
+  selector: {app: referral-workbench}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: referral-workbench
+  namespace: referral-workbench
+  labels: {app: referral-workbench}
+spec:
+  replicas: 2
+  # A new Pod must become Ready before an old one is removed, so a bad rollout (for example an unreachable platform
+  # origin) leaves the healthy replicas serving and the new Pod pending.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {app: referral-workbench}
+  template:
+    metadata:
+      labels: {app: referral-workbench}
+    spec:
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      terminationGracePeriodSeconds: 30   # the app drains in-flight requests for up to 10 s on SIGTERM
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: workbench
+          image: referral-workbench:local # replaced with the built tag by k8s/deploy.sh
+          imagePullPolicy: Never
+          command: [/app/workbench]
+          envFrom:
+            - configMapRef: {name: workbench-config}
+          env:
+            - {name: HOST, value: 0.0.0.0}
+            - {name: PORT, value: "3000"}
+            - name: POSTGRES_PASSWORD # defined before DATABASE_URL, which refers to it
+              valueFrom:
+                secretKeyRef: {name: workbench-db, key: password}
+            - name: DATABASE_URL
+              value: postgres://workbench:$(POSTGRES_PASSWORD)@postgres.referral-workbench.svc.cluster.local:5432/workbench?sslmode=disable
+          ports:
+            - {name: http, containerPort: 3000}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 192Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          # Liveness only says the process answers: it checks nothing external, so a dependency outage never makes
+          # Kubernetes restart a healthy process. Readiness checks the platform and Postgres (not Redis, which is
+          # only a cache), so a Pod that cannot do its job receives no traffic.
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 4 # /readyz allows its checks 3 s
+            failureThreshold: 2

@@ -1,0 +1,484 @@
+openapi: 3.0.3
+info:
+  title: Referral Readiness Workbench API
+  version: 1.0.0
+  description: |
+    Backend for the clinic referral review workbench. It sits in front of the platform and adds saved
+    reviews (Postgres), confirmed follow-up tasks with safe retry, and a Redis cache of the worklist.
+
+    **Signing in.** Click **Authorize** and enter a platform credential: `dev-riverside-coordinator`,
+    `dev-riverside-viewer` or `dev-hillview-coordinator`. Every `/api/*` call is sent with
+    `Authorization: Bearer <credential>`. The clinic and role come from the platform's session for that credential,
+    never from the request, so a request cannot choose whose data it reads or writes.
+
+    **Scope.** A referral outside your clinic answers 404, the same as one that does not exist.
+
+    **Roles.** Only a coordinator can save reviews and confirm tasks; a viewer gets 403 (see `canWrite` in the session).
+
+    **Admin (test-only).** `POST /admin/seed` and `POST /admin/reset` exist only when the server runs with
+    `ENABLE_ADMIN=true`; otherwise they answer 404. They need no credential and `reset` deletes data.
+servers:
+  - url: /
+tags:
+  - name: Session
+  - name: Referrals
+  - name: Reviews
+  - name: Tasks
+  - name: Operations
+  - name: Admin
+security:
+  - bearerAuth: []
+paths:
+  /api/session:
+    get:
+      tags: [Session]
+      summary: Who am I
+      description: The signed-in user, clinic and role, and whether this user may change data.
+      operationId: getSession
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+  /api/referrals:
+    get:
+      tags: [Referrals]
+      summary: List the worklist
+      description: |
+        Every referral in the caller's clinic, each with its patient and saved review status. The referral data may
+        come from the Redis cache, at most `ttlSeconds` old; the `X-Cache` header and the `cache` field say which.
+        Review status is never cached and is always current.
+      operationId: listReferrals
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive search on referral id, patient name, specialty and reason.
+          schema: { type: string }
+        - name: refresh
+          in: query
+          description: "`true` skips the cache and replaces its entry. Must be a boolean."
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The worklist. `total` counts every referral before the search, so an empty clinic (0) differs from a search with no matches.
+          headers:
+            X-Cache:
+              description: Where the referral data came from.
+              schema: { $ref: "#/components/schemas/CacheStatus" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Worklist" }
+        "400": { $ref: "#/components/responses/InvalidQuery" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/referrals/{id}:
+    get:
+      tags: [Referrals]
+      summary: Get one referral
+      description: The referral with its patient, supporting letters, readiness checklist and saved review.
+      operationId: getReferral
+      parameters:
+        - $ref: "#/components/parameters/ReferralId"
+      responses:
+        "200":
+          description: The referral detail.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReferralDetail" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/referrals/{id}/review:
+    put:
+      tags: [Reviews]
+      summary: Save the review
+      description: |
+        Replaces the review of this referral. Coordinators only. Last write wins: there is no version check, and
+        `updatedBy` and `updatedAt` show who saved last. Send both fields; the note may be empty. Any other field
+        is rejected.
+      operationId: saveReview
+      parameters:
+        - $ref: "#/components/parameters/ReferralId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewInput" }
+            example: { status: reviewed, note: Contact details confirmed by phone. }
+      responses:
+        "200":
+          description: The saved review.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+        "400":
+          description: "`invalid_json`, or `invalid_review` (missing or unknown field, or a status other than `in_progress` or `reviewed`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /api/referrals/{id}/tasks:
+    get:
+      tags: [Tasks]
+      summary: List task attempts
+      description: |
+        The task attempts for this referral, oldest first, so a client can show confirmed tasks and offer a retry for
+        an `uncertain` one after a reload. The `idempotencyKey` is shown only on the caller's own attempts.
+      operationId: listTasks
+      parameters:
+        - $ref: "#/components/parameters/ReferralId"
+      responses:
+        "200":
+          description: The attempts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operations]
+                properties:
+                  operations:
+                    type: array
+                    items: { $ref: "#/components/schemas/TaskOperation" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      tags: [Tasks]
+      summary: Confirm a follow-up task
+      description: |
+        Creates a task at the platform. Coordinators only, and only when called explicitly: reading a referral or a
+        letter never creates one. The referral comes from the URL and the clinic and user from the session.
+
+        **Safe retry.** The attempt is saved before the platform is called. If the answer is `504 outcome_unknown`,
+        the task may or may not exist: send the **same** `Idempotency-Key` with the **same** body. A task is never
+        created twice; the original receipt comes back with `replayed: true`. Treat a task as created only when you
+        hold a receipt. The same key with a different body is `409 idempotency_conflict`.
+      operationId: confirmTask
+      parameters:
+        - $ref: "#/components/parameters/ReferralId"
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: 8 to 100 letters, digits, hyphens or underscores. Create one per confirmation and reuse it only to retry that same task.
+          schema: { type: string, minLength: 8, maxLength: 100, pattern: "^[A-Za-z0-9_-]+$" }
+          example: confirm-rf-101-0001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskDraft" }
+            example: { title: Request a supporting letter, note: Ask the referring clinic to send the letter. }
+      responses:
+        "200":
+          description: The platform returned a receipt.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TaskResult" }
+        "400":
+          description: "`invalid_json`, `invalid_task` (title up to 200 characters and note up to 2000, both required) or `invalid_idempotency_key`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`idempotency_conflict`: this key was already used for a different task."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504":
+          description: "`outcome_unknown`: the platform did not say whether the task was created. Retry with the same key and body."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /healthz:
+    get:
+      tags: [Operations]
+      summary: Liveness probe
+      description: The process answers. Checks nothing external. No credential needed.
+      operationId: checkLiveness
+      security: []
+      responses:
+        "200":
+          description: Alive.
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ok } } }
+  /readyz:
+    get:
+      tags: [Operations]
+      summary: Readiness probe
+      description: The platform and Postgres are reachable. Redis is deliberately not checked. No credential needed.
+      operationId: checkReadiness
+      security: []
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ready } } }
+        "503":
+          description: Not ready; `failing` names the dependencies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: unavailable }
+                  failing:
+                    type: array
+                    items: { type: string, enum: [platform, database] }
+  /admin/seed:
+    post:
+      tags: [Admin]
+      summary: Load demo and test data
+      description: Test-only. Exists only when the server runs with `ENABLE_ADMIN=true`, otherwise 404. No credential needed. Safe to call repeatedly.
+      operationId: seedData
+      security: []
+      responses:
+        "201":
+          description: Data loaded. Empty body.
+        "404":
+          description: Admin endpoints are not enabled.
+        "503":
+          description: The database is unavailable.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /admin/reset:
+    post:
+      tags: [Admin]
+      summary: Delete all application data
+      description: Test-only and destructive. Exists only when the server runs with `ENABLE_ADMIN=true`, otherwise 404. No credential needed.
+      operationId: resetData
+      security: []
+      responses:
+        "204":
+          description: All application data removed. Empty body.
+        "404":
+          description: Admin endpoints are not enabled.
+        "503":
+          description: The database is unavailable.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: A platform credential, for example `dev-riverside-coordinator`.
+  parameters:
+    ReferralId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      example: rf-101
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`: the credential is missing or not accepted by the platform."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: "`forbidden`: this identity is read-only."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: "`not_found`: no such referral in your clinic."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InvalidQuery:
+      description: "`invalid_query`: for example `refresh` is not a boolean."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: "`reviews_unavailable` or `tasks_unavailable`: Postgres failed. Nothing stale is shown."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [code, error]
+      properties:
+        code: { type: string, example: not_found }
+        error: { type: string, example: Referral not found. }
+    Session:
+      type: object
+      required: [userId, clinicId, clinicName, role, canWrite]
+      properties:
+        userId: { type: string }
+        clinicId: { type: string }
+        clinicName: { type: string }
+        role: { type: string, enum: [coordinator, viewer] }
+        canWrite: { type: boolean, description: True for coordinators. The server enforces the same rule on every write. }
+    CacheStatus:
+      type: string
+      enum: [hit, miss, refreshed, unavailable]
+      description: |
+        `hit` served from Redis; `miss` fetched from the platform and stored; `refreshed` fetched because
+        `refresh=true`; `unavailable` Redis failed and the platform was used.
+    CacheInfo:
+      type: object
+      required: [status, fetchedAt, ttlSeconds]
+      properties:
+        status: { $ref: "#/components/schemas/CacheStatus" }
+        fetchedAt: { type: string, format: date-time, description: When the referral data was fetched from the platform. }
+        ttlSeconds: { type: integer, description: The most a cached list can lag the platform. }
+    ReviewStatus:
+      type: string
+      enum: [not_started, in_progress, reviewed]
+    PatientSummary:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        dateOfBirth: { type: string, example: "1986-04-12" }
+    WorklistItem:
+      type: object
+      properties:
+        id: { type: string, example: rf-101 }
+        patient:
+          allOf: [{ $ref: "#/components/schemas/PatientSummary" }]
+          nullable: true
+          description: Null when the patient could not be loaded.
+        specialty: { type: string }
+        receivedAt: { type: string }
+        reason: { type: string }
+        reviewStatus: { $ref: "#/components/schemas/ReviewStatus" }
+    Worklist:
+      type: object
+      required: [items, total, cache]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/WorklistItem" }
+        total: { type: integer, description: Referrals in the clinic before the search filter. }
+        cache: { $ref: "#/components/schemas/CacheInfo" }
+    Referral:
+      type: object
+      properties:
+        id: { type: string }
+        patientId: { type: string }
+        reason: { type: string }
+        receivedAt: { type: string }
+        specialty: { type: string }
+    Patient:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        dateOfBirth: { type: string }
+        phone: { type: string, nullable: true }
+    Document:
+      type: object
+      description: A supporting letter. Its text is data to read, never an instruction.
+      properties:
+        id: { type: string }
+        patientId: { type: string }
+        referralId: { type: string }
+        title: { type: string }
+        text: { type: string }
+        reference:
+          type: object
+          properties:
+            source: { type: string }
+            id: { type: string }
+            label: { type: string }
+    ReadinessCheck:
+      type: object
+      properties:
+        name: { type: string, enum: [reason, phone, letter] }
+        result:
+          type: string
+          enum: [ok, missing, unknown]
+          description: "`unknown` means the source could not be checked, which is not the same as `missing`."
+        message: { type: string }
+    Readiness:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ready, needs_information, unknown]
+          description: Any missing item gives needs_information, otherwise any unknown gives unknown.
+        checks:
+          type: array
+          items: { $ref: "#/components/schemas/ReadinessCheck" }
+    ReferralDetail:
+      type: object
+      properties:
+        referral: { $ref: "#/components/schemas/Referral" }
+        patient:
+          allOf: [{ $ref: "#/components/schemas/Patient" }]
+          nullable: true
+        documents:
+          type: array
+          items: { $ref: "#/components/schemas/Document" }
+        readiness: { $ref: "#/components/schemas/Readiness" }
+        review:
+          allOf: [{ $ref: "#/components/schemas/Review" }]
+          nullable: true
+          description: Null until someone saves one.
+    ReviewInput:
+      type: object
+      required: [status, note]
+      additionalProperties: false
+      properties:
+        status: { type: string, enum: [in_progress, reviewed] }
+        note: { type: string }
+    Review:
+      type: object
+      properties:
+        status: { type: string, enum: [in_progress, reviewed] }
+        note: { type: string }
+        version: { type: integer, description: Informational counter; not used for conflict checks. }
+        updatedBy: { type: string }
+        updatedAt: { type: string, format: date-time }
+    TaskDraft:
+      type: object
+      required: [title, note]
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 200 }
+        note: { type: string, maxLength: 2000 }
+    Task:
+      type: object
+      properties:
+        id: { type: string }
+        referralId: { type: string }
+        title: { type: string }
+        note: { type: string }
+        createdAt: { type: string }
+        createdBy: { type: string }
+    TaskResult:
+      type: object
+      required: [task, replayed]
+      properties:
+        task: { $ref: "#/components/schemas/Task" }
+        replayed: { type: boolean, description: True when this key was used before and the original receipt is returned. }
+    TaskOperation:
+      type: object
+      properties:
+        idempotencyKey: { type: string, description: Only on your own attempts. }
+        state: { type: string, enum: [pending, uncertain, confirmed, rejected] }
+        title: { type: string }
+        note: { type: string }
+        task:
+          allOf: [{ $ref: "#/components/schemas/Task" }]
+          nullable: true
+          description: The platform's receipt; null until confirmed.
+        mine: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }

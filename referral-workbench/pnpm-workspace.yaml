@@ -1,0 +1,8 @@
+# esbuild needs its install script to fetch the platform binary.
+allowBuilds:
+  esbuild: true
+# These pinned releases are newer than pnpm's minimum release age.
+minimumReleaseAgeExclude:
+  - '@vitest/mocker@5.0.4'
+  - '@vitest/spy@5.0.4'
+  - vitest@5.0.4

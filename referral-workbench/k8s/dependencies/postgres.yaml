@@ -1,0 +1,91 @@
+# Postgres holds the application's durable state (reviews and task operations). A StatefulSet with a volume claim
+# template keeps the data on its PVC when the Pod is deleted or replaced: the new Pod mounts the same claim.
+#
+# The password is NOT in this repository. It is read from the Secret "workbench-db" (key "password"), which
+# k8s/deploy.sh creates once with a random value. The namespace enforces the "restricted" Pod Security level, so
+# the Pod runs as the image's postgres user (999), never as root, with no privilege escalation and no capabilities.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: referral-workbench
+  labels: {app: postgres}
+spec:
+  selector: {app: postgres}
+  ports:
+    - {name: postgres, port: 5432, targetPort: postgres}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: referral-workbench
+  labels: {app: postgres}
+spec:
+  serviceName: postgres
+  replicas: 1 # one writer; no replication, no backups (see README.md)
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60 # time for a clean shutdown (checkpoint) on Pod deletion
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999 # makes the mounted volume writable by the postgres user
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: postgres
+          image: postgres:17.11-bookworm@sha256:3645570cccdfa447589da9f57dd740faa29b30938e861289a5574b6ca6b03826
+          ports:
+            - {name: postgres, containerPort: 5432}
+          env:
+            - {name: POSTGRES_USER, value: workbench}
+            - {name: POSTGRES_DB, value: workbench}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: workbench-db, key: password}
+            # A subdirectory, because the volume's root holds lost+found on some storage classes and initdb
+            # refuses a non-empty directory.
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          # Postgres is slow to initialise on the first start, so the startup probe allows up to two minutes
+          # before liveness takes over.
+          startupProbe:
+            exec: {command: [pg_isready, -U, workbench, -d, workbench]}
+            periodSeconds: 3
+            failureThreshold: 40
+          livenessProbe:
+            exec: {command: [pg_isready, -U, workbench, -d, workbench]}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            exec: {command: [pg_isready, -U, workbench, -d, workbench]}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: run, mountPath: /var/run/postgresql}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: run
+          emptyDir: {sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}

@@ -1,0 +1,58 @@
+# The mock platform, standing in for the real records system in the local cluster. It keeps tasks in memory, so
+# it runs as a single replica and forgets them when it restarts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-platform
+  namespace: referral-workbench
+  labels: {app: mock-platform}
+spec:
+  selector: {app: mock-platform}
+  ports:
+    - {name: http, port: 4000, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-platform
+  namespace: referral-workbench
+  labels: {app: mock-platform}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: mock-platform}
+  template:
+    metadata:
+      labels: {app: mock-platform}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mock-platform
+          image: referral-workbench:local # replaced with the built tag by scripts/cluster.sh
+          imagePullPolicy: Never
+          command: [/app/mockplatform]
+          env:
+            - {name: HOST, value: 0.0.0.0}
+            - {name: PORT, value: "4000"}
+          ports:
+            - {name: http, containerPort: 4000}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
